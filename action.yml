@@ -1,0 +1,120 @@
+name: Integration Watch
+description: Check provider SDK and API versions (Stripe, Razorpay, Shopify, PayPal, ...) in any repository, any stack
+author: Aerele Technologies
+branding:
+  icon: activity
+  color: orange
+
+inputs:
+  path:
+    description: Directory to scan
+    default: "."
+  catalog:
+    description: Catalog URL(s) or file(s), comma separated. Empty = public catalog
+    default: ""
+  fail-on:
+    description: "Fail the step at or above: none | unknown | minor | major | deprecated | unsupported | sunset"
+    default: "none"
+  checks:
+    description: "Comma list of checks: sdk, api"
+    default: "sdk,api"
+  include-tests:
+    description: Also scan test files for API usage
+    default: "false"
+  comment:
+    description: Post / update one summary comment on pull requests
+    default: "true"
+  sarif:
+    description: Upload results to GitHub code scanning (needs security-events write permission)
+    default: "false"
+  python-version:
+    description: Python used to run the tool
+    default: "3.12"
+
+outputs:
+  exit-code:
+    description: 0 if below the fail-on threshold, 1 otherwise
+    value: ${{ steps.scan.outputs.exit-code }}
+  report-json:
+    description: Path of the JSON report
+    value: ${{ steps.scan.outputs.report-json }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install integration-watch
+      shell: bash
+      run: python -m pip install --quiet "$GITHUB_ACTION_PATH"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        IW_PATH: ${{ inputs.path }}
+        IW_CATALOG: ${{ inputs.catalog }}
+        IW_FAIL_ON: ${{ inputs.fail-on }}
+        IW_CHECKS: ${{ inputs.checks }}
+        IW_TESTS: ${{ inputs.include-tests }}
+      run: |
+        set -uo pipefail
+        out="$RUNNER_TEMP/integration-watch"
+        mkdir -p "$out"
+        args=(scan --path "$IW_PATH" --checks "$IW_CHECKS")
+        if [ -n "$IW_CATALOG" ]; then
+          IFS=',' read -ra cats <<< "$IW_CATALOG"
+          for c in "${cats[@]}"; do args+=(--catalog "$(echo "$c" | xargs)"); done
+        fi
+        [ "$IW_TESTS" = "true" ] && args+=(--include-tests)
+        integration-watch "${args[@]}" --format table
+        integration-watch "${args[@]}" --format json --output "$out/report.json"
+        integration-watch "${args[@]}" --format markdown --output "$out/report.md"
+        integration-watch "${args[@]}" --format sarif --output "$out/report.sarif"
+        integration-watch "${args[@]}" --format json --output /dev/null --fail-on "$IW_FAIL_ON"
+        code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        echo "report-json=$out/report.json" >> "$GITHUB_OUTPUT"
+        echo "report-dir=$out" >> "$GITHUB_OUTPUT"
+        cat "$out/report.md" >> "$GITHUB_STEP_SUMMARY"
+        exit 0
+
+    - name: Upload SARIF
+      if: inputs.sarif == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.report-dir }}/report.sarif
+        category: integration-watch
+
+    - name: Comment on pull request
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPORT: ${{ steps.scan.outputs.report-dir }}/report.md
+        PR: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        marker="<!-- integration-watch -->"
+        body="$(printf '%s\n%s' "$marker" "$(cat "$REPORT")")"
+        existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+          --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)
+        if [ -n "$existing" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$existing" -f body="$body" > /dev/null
+        else
+          gh api -X POST "repos/$REPO/issues/$PR/comments" -f body="$body" > /dev/null
+        fi
+
+    - name: Enforce fail-on
+      shell: bash
+      env:
+        CODE: ${{ steps.scan.outputs.exit-code }}
+        IW_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        if [ "$CODE" != "0" ]; then
+          echo "::error::Provider SDK/API findings at or above '$IW_FAIL_ON'"
+          exit 1
+        fi
